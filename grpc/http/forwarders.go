@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -233,7 +234,10 @@ func NewStreamForwarder(messageKey func(proto.Message) (string, error)) StreamFo
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w = withKeepalive(processCtx, w)
 		}
-		dataByKey := make(map[string][]byte)
+		// The hash of the last message sent for each key. A hash instead of the message's
+		// encoding keeps the memory per key small: a stream can see every object of a large
+		// collection.
+		sentByKey := make(map[string][sha256.Size]byte)
 		m := newMarshaler(req, isSSE)
 		if messageKey != nil {
 			oldRecv := recv
@@ -255,9 +259,9 @@ func NewStreamForwarder(messageKey func(proto.Message) (string, error)) StreamFo
 					if err != nil {
 						return nil, err
 					}
-					prevData, ok := dataByKey[key]
-					if !ok || string(prevData) != string(data) {
-						dataByKey[key] = data
+					sum := sha256.Sum256(data)
+					if prev, ok := sentByKey[key]; !ok || prev != sum {
+						sentByKey[key] = sum
 						return msg, nil
 					}
 				}

@@ -3,11 +3,19 @@ package http
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 type testStruct struct {
@@ -100,4 +108,49 @@ func TestFlushFailed(t *testing.T) {
 	flush(&f)
 
 	assert.False(t, flushed)
+}
+
+// The stream forwarder skips a message when its encoding equals the last message sent for its
+// key, and sends it when it differs.
+func TestStreamForwarderSkipsUnchangedMessages(t *testing.T) {
+	var msgs []proto.Message
+	for _, v := range []string{"a1", "b1", "a1", "a2", "a2", "b1", "b2", "a1"} {
+		msgs = append(msgs, wrapperspb.String(v))
+	}
+	recv := func() (proto.Message, error) {
+		if len(msgs) == 0 {
+			return nil, io.EOF
+		}
+		msg := msgs[0]
+		msgs = msgs[1:]
+		return msg, nil
+	}
+	key := func(msg proto.Message) (string, error) {
+		return msg.(*wrapperspb.StringValue).GetValue()[:1], nil
+	}
+	req := httptest.NewRequest(http.MethodGet, "/stream?fields=result.value", http.NoBody)
+	w := httptest.NewRecorder()
+	ctx := runtime.NewServerMetadataContext(context.Background(), runtime.ServerMetadata{})
+
+	NewStreamForwarder(key)(ctx, runtime.NewServeMux(), nil, w, req, recv)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, []string{"a1", "b1", "a2", "b2", "a1"}, streamedValues(t, w.Body))
+}
+
+// streamedValues returns the value of each result a stream forwarder wrote.
+func streamedValues(t *testing.T, body io.Reader) []string {
+	t.Helper()
+	var values []string
+	dec := json.NewDecoder(body)
+	for dec.More() {
+		var chunk struct {
+			Result struct {
+				Value string `json:"value"`
+			} `json:"result"`
+		}
+		require.NoError(t, dec.Decode(&chunk))
+		values = append(values, chunk.Result.Value)
+	}
+	return values
 }
