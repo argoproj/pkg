@@ -21,6 +21,10 @@ type messageMarshaler struct {
 	exclude        bool
 	isSSE          bool
 	fieldProcessor FieldProcessor
+	// sending and sendingData hold the message the stream forwarder last decided to send and
+	// its encoding, so that writing the message doesn't encode it a second time.
+	sending     proto.Message
+	sendingData []byte
 }
 
 func (m *messageMarshaler) Unmarshal(data []byte, v interface{}) error {
@@ -47,6 +51,13 @@ func (m *messageMarshaler) ContentType(_ interface{}) string {
 type FieldProcessor func(val interface{}, fields map[string]interface{}, exclude bool) (interface{}, error)
 
 func (m *messageMarshaler) Marshal(v interface{}) ([]byte, error) {
+	if m.sending != nil {
+		if chunk, ok := v.(map[string]interface{}); ok && len(chunk) == 1 && chunk["result"] == m.sending {
+			data := m.sendingData
+			m.sending, m.sendingData = nil, nil
+			return data, nil
+		}
+	}
 	var dataBytes []byte
 	var err error
 
@@ -258,6 +269,7 @@ func NewStreamForwarder(messageKey func(proto.Message) (string, error)) StreamFo
 					prevData, ok := dataByKey[key]
 					if !ok || string(prevData) != string(data) {
 						dataByKey[key] = data
+						m.sending, m.sendingData = msg, data
 						return msg, nil
 					}
 				}
